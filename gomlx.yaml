@@ -1,0 +1,38 @@
+# GoMLX module dependency mapping for update_deps.
+# Each key is a module directory path (relative to the workspace root),
+# and its value is the list of module directories it depends on.
+
+compute: []
+
+go-xla:
+  - compute
+
+go-xla/cmd/pjrt_installer:
+  - go-xla
+
+go-darwinml:
+  - compute
+
+compute-onnx:
+  - compute
+
+compute-onnx/cmd/onnxruntime_installer:
+  - compute-onnx
+
+gomlx:
+  - compute
+  - go-xla
+  - compute-onnx
+  - go-darwinml
+
+go-huggingface:
+  - gomlx
+
+onnx-gomlx:
+  - gomlx
+  - go-huggingface
+
+gomlx/examples:
+  - gomlx
+  - go-huggingface
+  - onnx-gomlx
