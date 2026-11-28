@@ -47,6 +47,20 @@ All modules within the same Git repository share a single canonical repository v
 - If a sub-module was previously lagging behind the root repository version (or had no prior tag), it adopts the current repository version when updated.
 - If the root module had no changes, but a sub-module has new commits or updated dependencies and was already at the repository's version, the repository version is bumped once and applied to the sub-module.
 
+### 4. Untagged Internal Leaf Modules (`no_tag: true`)
+Internal helper or generator sub-modules that end-users do not import or install can be marked with `no_tag: true` using the mapping form in the YAML config:
+
+```yaml
+go-huggingface/modeltests/internal/generators/yzma:
+  deps:
+    - go-huggingface
+  no_tag: true
+```
+
+- In `-tag` mode (including with `-force`), `update_deps` still updates the module's dependencies to the latest tagged versions, runs `go mod tidy`, and commits/pushes any `go.mod`/`go.sum` changes, but **never creates or pushes Git tags** and **never bumps the parent repository's version**.
+- `no_tag: true` modules **must be leaf modules**: if any other module depends on a `no_tag` module, `update_deps` fails with a configuration error.
+- Commits inside a `no_tag` sub-module directory remain excluded from the parent root module's change detection (`:(exclude)<subdir>`), so updating a `no_tag` sub-module does not trigger a version bump on its parent repository.
+
 ---
 
 ## Usage
@@ -94,12 +108,16 @@ At the end of execution, `update_deps` prints a summary table:
 
 ## Dependency Configuration Example (`gomlx.yaml`)
 
-The `-deps` flag accepts a YAML file where each top-level key is a module directory path relative to the workspace root, and its value is the list of local module directory paths it depends on:
+The `-deps` flag accepts a YAML file where each top-level key is a module directory path relative to the workspace root. Its value is either:
+- A shorthand list of local module directory paths it depends on, or
+- A mapping with `deps` (list of dependency paths) and optional settings (`no_tag: true`):
 
 ```yaml
 # GoMLX module dependency mapping for update_deps.
-# Each key is a module directory path (relative to the workspace root),
-# and its value is the list of module directories it depends on.
+# Each key is a module directory path (relative to the workspace root).
+# Its value is either a list of module directories it depends on, or a mapping
+# with "deps" (list of dependencies) and optional settings such as "no_tag: true"
+# for leaf modules whose dependencies are updated without creating git tags.
 
 compute: []
 
@@ -135,4 +153,14 @@ gomlx/examples:
   - gomlx
   - go-huggingface
   - onnx-gomlx
+
+go-huggingface/modeltests/internal/generators/yzma:
+  deps:
+    - go-huggingface
+  no_tag: true
+
+onnx-gomlx/modeltests/internal/generators/ort:
+  deps:
+    - go-huggingface
+  no_tag: true
 ```

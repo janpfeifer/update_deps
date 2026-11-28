@@ -1,6 +1,8 @@
 # GoMLX module dependency mapping for update_deps.
-# Each key is a module directory path (relative to the workspace root),
-# and its value is the list of module directories it depends on.
+# Each key is a module directory path (relative to the workspace root).
+# Its value is either a list of module directories it depends on, or a mapping
+# with "deps" (list of dependencies) and optional settings such as "no_tag: true"
+# for leaf modules whose dependencies are updated without creating git tags.
 
 compute: []
 
@@ -36,3 +38,13 @@ gomlx/examples:
   - gomlx
   - go-huggingface
   - onnx-gomlx
+
+go-huggingface/modeltests/internal/generators/yzma:
+  deps:
+    - go-huggingface
+  no_tag: true
+
+onnx-gomlx/modeltests/internal/generators/ort:
+  deps:
+    - go-huggingface
+  no_tag: true

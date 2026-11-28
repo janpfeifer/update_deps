@@ -33,12 +33,66 @@ type ModuleResult struct {
 	Updated    bool
 }
 
+// ModuleConfig holds the dependency list and options for a single module in the YAML config.
+// It supports both the shorthand list form (a list of dependency paths) and the mapping form:
+//
+//	my/module:
+//	  deps:
+//	    - other/module
+//	  no_tag: true
+type ModuleConfig struct {
+	Deps  []string `yaml:"deps"`
+	NoTag bool     `yaml:"no_tag"`
+}
+
+// UnmarshalYAML implements yaml.Unmarshaler so a module entry can be either
+// a plain sequence of dependency paths or a mapping with "deps" and options.
+func (c *ModuleConfig) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.AliasNode && value.Alias != nil {
+		value = value.Alias
+	}
+	switch value.Kind {
+	case yaml.SequenceNode:
+		var deps []string
+		if err := value.Decode(&deps); err != nil {
+			return err
+		}
+		c.Deps = deps
+		return nil
+	case yaml.ScalarNode:
+		if value.Tag == "!!null" {
+			return nil
+		}
+		return fmt.Errorf("invalid module config: expected a dependency list or mapping, got %s", value.ShortTag())
+	case yaml.MappingNode:
+		for i := 0; i < len(value.Content); i += 2 {
+			key := value.Content[i].Value
+			val := value.Content[i+1]
+			switch key {
+			case "deps":
+				if err := val.Decode(&c.Deps); err != nil {
+					return fmt.Errorf("invalid deps field: %w", err)
+				}
+			case "no_tag":
+				if err := val.Decode(&c.NoTag); err != nil {
+					return fmt.Errorf("invalid no_tag field: %w", err)
+				}
+			default:
+				return fmt.Errorf("unknown module option %q (supported options: deps, no_tag)", key)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("invalid module config: expected a dependency list or mapping, got %s", value.ShortTag())
+	}
+}
+
 // moduleDirs defines the order in which repositories and sub-modules should be processed.
-// Initialized in topological order based on moduleDeps loaded from the -deps YAML file.
+// Initialized in topological order based on moduleConfigs loaded from the -deps YAML file.
 var moduleDirs []string
 
-// moduleDeps maps the dependencies of each module: the module key depends on the list of module values.
-var moduleDeps map[string][]string
+// moduleConfigs maps each module directory path to its dependencies and options.
+var moduleConfigs map[string]ModuleConfig
 
 // moduleHashes stores the mapping from module name to its latest commit hash (for hash mode).
 var moduleHashes = make(map[string]string)
@@ -59,47 +113,52 @@ func init() {
 	flag.BoolVar(flagDryRun, "dry", false, "Alias for -dry-run")
 }
 
-// loadModuleDeps reads a YAML file mapping module directories to their dependencies
-// and computes their topological processing order.
-func loadModuleDeps(path string) (map[string][]string, []string, error) {
+// loadModuleDeps reads a YAML file mapping module directories to their dependencies and options,
+// validates the dependency graph, and computes their topological processing order.
+func loadModuleDeps(path string) (map[string]ModuleConfig, []string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to read deps file %s: %w", path, err)
 	}
-	var depsMap map[string][]string
-	if err := yaml.Unmarshal(data, &depsMap); err != nil {
+	var configs map[string]ModuleConfig
+	if err := yaml.Unmarshal(data, &configs); err != nil {
 		return nil, nil, fmt.Errorf("failed to parse YAML in %s: %w", path, err)
 	}
-	if len(depsMap) == 0 {
+	if len(configs) == 0 {
 		return nil, nil, fmt.Errorf("no modules defined in %s", path)
 	}
-	ordered, err := computeTopologicalOrder(depsMap)
+	ordered, err := computeTopologicalOrder(configs)
 	if err != nil {
 		return nil, nil, err
 	}
-	return depsMap, ordered, nil
+	return configs, ordered, nil
 }
 
-// computeTopologicalOrder returns a deterministic topological ordering of the modules in depsMap.
-func computeTopologicalOrder(depsMap map[string][]string) ([]string, error) {
-	for mod, deps := range depsMap {
-		for _, dep := range deps {
-			if _, ok := depsMap[dep]; !ok {
+// computeTopologicalOrder validates module dependencies and returns a deterministic topological ordering.
+// It rejects undefined dependencies, cycles, and any dependency on a no_tag module (which must be a leaf).
+func computeTopologicalOrder(configs map[string]ModuleConfig) ([]string, error) {
+	for mod, cfg := range configs {
+		for _, dep := range cfg.Deps {
+			depCfg, ok := configs[dep]
+			if !ok {
 				return nil, fmt.Errorf("module %q depends on %q, which is not defined in the dependencies map", mod, dep)
+			}
+			if depCfg.NoTag {
+				return nil, fmt.Errorf("module %q depends on %q, which has no_tag enabled (no_tag modules must be leaf modules with no dependents)", mod, dep)
 			}
 		}
 	}
 
 	var ordered []string
 	visited := make(map[string]bool)
-	for len(visited) < len(depsMap) {
+	for len(visited) < len(configs) {
 		var ready []string
-		for mod, deps := range depsMap {
+		for mod, cfg := range configs {
 			if visited[mod] {
 				continue
 			}
 			allDepsVisited := true
-			for _, dep := range deps {
+			for _, dep := range cfg.Deps {
 				if !visited[dep] {
 					allDepsVisited = false
 					break
@@ -256,7 +315,7 @@ func main() {
 	}
 
 	var err error
-	moduleDeps, moduleDirs, err = loadModuleDeps(*flagDeps)
+	moduleConfigs, moduleDirs, err = loadModuleDeps(*flagDeps)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading dependencies: %v\n", err)
 		os.Exit(1)
@@ -459,7 +518,7 @@ func processDirectoryHash(rootDir, dir string) error {
 	fmt.Printf("    Module: %s\n", moduleName)
 
 	var updated bool
-	if len(moduleDeps[dir]) > 0 {
+	if len(moduleConfigs[dir].Deps) > 0 {
 		var err error
 		updated, err = updateDependenciesHash(absDir, moduleName)
 		if err != nil {
@@ -496,6 +555,22 @@ func processDirectoryTag(rootDir, dir, bumpType string) error {
 		return err
 	}
 	fmt.Printf("    Module: %s\n", moduleName)
+
+	// Modules with no_tag still have their dependencies updated to the latest tagged versions
+	// (and committed/pushed if changed), but are never tagged and never bump repoVersions.
+	if moduleConfigs[dir].NoTag {
+		depsUpdated, err := updateDependenciesTag(absDir, moduleName)
+		if err != nil {
+			return err
+		}
+		fmt.Println("    Tag status: [skipped] (no_tag)")
+		moduleResults = append(moduleResults, ModuleResult{
+			ModuleName: moduleName,
+			TagOrHash:  "(no tag)",
+			Updated:    depsUpdated,
+		})
+		return nil
+	}
 
 	// Ensure we know the baseline repo version
 	if _, ok := repoVersions[repoDir]; !ok {
