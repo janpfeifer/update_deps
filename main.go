@@ -1001,7 +1001,7 @@ func prependChangelogHeader(dir string, ver Version) (bool, error) {
 		return false, nil
 	}
 
-	headerLine := fmt.Sprintf("# %s, %s", verStr, nowFunc().Format("2006-01-02"))
+	headerLine := fmt.Sprintf("## %s - %s", verStr, nowFunc().Format("2006-01-02"))
 	if *flagDryRun {
 		fmt.Printf("    (dry-run) Would prepend %q to %s, commit, and push\n", headerLine, changelogRel)
 		return true, nil
