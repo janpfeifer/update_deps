@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/lipgloss/table"
@@ -108,6 +109,9 @@ var repoBumped = make(map[string]bool)
 
 // moduleResults stores the processing summary for all modules in order.
 var moduleResults []ModuleResult
+
+// nowFunc returns the current time; overridden in tests for deterministic dates.
+var nowFunc = time.Now
 
 func init() {
 	flag.BoolVar(flagDryRun, "dry", false, "Alias for -dry-run")
@@ -632,6 +636,10 @@ func processDirectoryTag(rootDir, dir, bumpType string) error {
 			fmt.Printf("    Tag status: [none] -> CREATED %s\n", fullTag)
 		}
 
+		if _, err := prependChangelogHeader(absDir, curVer); err != nil {
+			return err
+		}
+
 		if !*flagDryRun {
 			if err := runCommand(absRepoDir, "git", "tag", fullTag); err != nil {
 				return fmt.Errorf("failed to create tag %s: %w", fullTag, err)
@@ -938,11 +946,11 @@ func runGoGet(dir, dep, target string) error {
 
 // hasGoModChanges checks if go.mod or go.sum have uncommitted changes.
 func hasGoModChanges(dir string) (bool, error) {
-	cmd := exec.Command("git", "diff", "--exit-code", "go.mod", "go.sum")
+	cmd := exec.Command("git", "diff", "--exit-code", "--", "go.mod", "go.sum")
 	cmd.Dir = dir
 	err := cmd.Run()
 	if err != nil {
-		if _, ok := err.(*exec.ExitError); ok {
+		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
 			return true, nil
 		}
 		return false, fmt.Errorf("failed to check git diff: %w", err)
@@ -950,10 +958,85 @@ func hasGoModChanges(dir string) (bool, error) {
 	return false, nil
 }
 
+// hasChangelogVersionHeader reports whether trimmed changelog text already starts
+// with a top-level heading for verStr (e.g. "# v0.29.0" or "# v0.29.0, 2026-11-28").
+func hasChangelogVersionHeader(trimmed, verStr string) bool {
+	firstLine, _, _ := strings.Cut(trimmed, "\n")
+	firstLine = strings.TrimRight(firstLine, "\r")
+	prefix := "# " + verStr
+	if !strings.HasPrefix(firstLine, prefix) {
+		return false
+	}
+	rest := firstLine[len(prefix):]
+	return rest == "" || rest[0] == ',' || rest[0] == ' ' || rest[0] == ':'
+}
+
+// prependChangelogHeader prepends "# vX.Y.Z, YYYY-MM-DD" to docs/CHANGELOG.md in dir
+// (if present and not already headed with that version), committing and pushing the change
+// before the tag is created. Returns true if the changelog was (or would be in dry-run) updated.
+func prependChangelogHeader(dir string, ver Version) (bool, error) {
+	changelogRel := filepath.Join("docs", "CHANGELOG.md")
+	changelogPath := filepath.Join(dir, changelogRel)
+
+	info, err := os.Stat(changelogPath)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to stat %s: %w", changelogPath, err)
+	}
+	if info.IsDir() {
+		return false, nil
+	}
+
+	contentBytes, err := os.ReadFile(changelogPath)
+	if err != nil {
+		return false, fmt.Errorf("failed to read %s: %w", changelogPath, err)
+	}
+
+	verStr := ver.Semver()
+	trimmed := strings.TrimLeft(string(contentBytes), "\r\n")
+	if hasChangelogVersionHeader(trimmed, verStr) {
+		fmt.Printf("    %s already has header for %s, skipping.\n", changelogRel, verStr)
+		return false, nil
+	}
+
+	headerLine := fmt.Sprintf("# %s, %s", verStr, nowFunc().Format("2006-01-02"))
+	if *flagDryRun {
+		fmt.Printf("    (dry-run) Would prepend %q to %s, commit, and push\n", headerLine, changelogRel)
+		return true, nil
+	}
+
+	var updated string
+	if trimmed == "" {
+		updated = headerLine + "\n"
+	} else {
+		updated = headerLine + "\n\n" + trimmed
+	}
+	if err := os.WriteFile(changelogPath, []byte(updated), info.Mode().Perm()); err != nil {
+		return false, fmt.Errorf("failed to write %s: %w", changelogPath, err)
+	}
+
+	fmt.Printf("    Updated %s with %q, committing and pushing...\n", changelogRel, headerLine)
+	if err := commitAndPushFiles(dir, fmt.Sprintf("Update %s for %s.", changelogRel, verStr), changelogRel); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // commitAndPush commits changes to go.mod/go.sum and pushes them to the remote.
 func commitAndPush(dir, moduleName string) error {
-	msg := fmt.Sprintf("Updated dependencies.")
-	if err := runCommand(dir, "git", "add", "go.mod", "go.sum"); err != nil {
+	files := []string{"go.mod"}
+	if _, err := os.Stat(filepath.Join(dir, "go.sum")); err == nil {
+		files = append(files, "go.sum")
+	}
+	return commitAndPushFiles(dir, "Updated dependencies.", files...)
+}
+
+// commitAndPushFiles stages the specified files, commits them with msg, and pushes to origin main.
+func commitAndPushFiles(dir, msg string, files ...string) error {
+	addArgs := append([]string{"add"}, files...)
+	if err := runCommand(dir, "git", addArgs...); err != nil {
 		return fmt.Errorf("failed to git add: %w", err)
 	}
 	if err := runCommand(dir, "git", "commit", "-m", msg); err != nil {

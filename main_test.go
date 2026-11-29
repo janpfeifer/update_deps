@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestVersionBump(t *testing.T) {
@@ -542,6 +543,191 @@ func TestUpdateAllModulesNoTagDryRun(t *testing.T) {
 			if moduleResults[i] != want {
 				t.Errorf("moduleResults[%d] = %+v, want %+v", i, moduleResults[i], want)
 			}
+		}
+	})
+}
+
+func runGitTest(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestPrependChangelogHeader(t *testing.T) {
+	origNow := nowFunc
+	origDryRun := *flagDryRun
+	nowFunc = func() time.Time { return time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC) }
+	defer func() {
+		nowFunc = origNow
+		*flagDryRun = origDryRun
+	}()
+
+	t.Run("missing changelog is a no-op", func(t *testing.T) {
+		*flagDryRun = false
+		tmpDir := t.TempDir()
+		updated, err := prependChangelogHeader(tmpDir, Version{Major: 0, Minor: 1, Patch: 2})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if updated {
+			t.Errorf("updated = true, want false when docs/CHANGELOG.md does not exist")
+		}
+	})
+
+	t.Run("dry-run reports update without modifying file", func(t *testing.T) {
+		*flagDryRun = true
+		tmpDir := t.TempDir()
+		docsDir := filepath.Join(tmpDir, "docs")
+		if err := os.MkdirAll(docsDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		origContent := "- 2026-11-26:\n  - Feature A\n"
+		clPath := filepath.Join(docsDir, "CHANGELOG.md")
+		if err := os.WriteFile(clPath, []byte(origContent), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		updated, err := prependChangelogHeader(tmpDir, Version{Major: 0, Minor: 2, Patch: 0})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !updated {
+			t.Errorf("updated = false, want true in dry-run")
+		}
+		got, err := os.ReadFile(clPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		if string(got) != origContent {
+			t.Errorf("dry-run modified CHANGELOG.md: got %q, want %q", string(got), origContent)
+		}
+	})
+
+	t.Run("hasChangelogVersionHeader boundary checks", func(t *testing.T) {
+		if !hasChangelogVersionHeader("# v0.4.2, 2026-11-28\n\n- entry\n", "v0.4.2") {
+			t.Errorf("expected match for exact version with comma")
+		}
+		if !hasChangelogVersionHeader("# v0.4.2\n", "v0.4.2") {
+			t.Errorf("expected match for exact version alone")
+		}
+		if hasChangelogVersionHeader("# v0.4.26, 2026-11-28\n\n- entry\n", "v0.4.2") {
+			t.Errorf("v0.4.2 must not match v0.4.26")
+		}
+	})
+
+	t.Run("end-to-end tag bump prepends changelog before tagging and stays clean on re-run", func(t *testing.T) {
+		*flagDryRun = false
+		tmpDir := t.TempDir()
+
+		// Create a local bare remote and a repo with docs/CHANGELOG.md and a submodule.
+		bareDir := filepath.Join(tmpDir, "lib.git")
+		if err := os.MkdirAll(bareDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll bare: %v", err)
+		}
+		runGitTest(t, bareDir, "init", "--bare", "-b", "main")
+
+		libDir := filepath.Join(tmpDir, "lib")
+		initTestGitRepo(t, libDir, "example.com/lib", nil, "", false)
+		if err := os.MkdirAll(filepath.Join(libDir, "docs"), 0o755); err != nil {
+			t.Fatalf("MkdirAll docs: %v", err)
+		}
+		initialCL := "- 2026-11-26:\n  - Initial release notes.\n"
+		clPath := filepath.Join(libDir, "docs", "CHANGELOG.md")
+		if err := os.WriteFile(clPath, []byte(initialCL), 0o644); err != nil {
+			t.Fatalf("WriteFile CHANGELOG.md: %v", err)
+		}
+		// Add a minimal main.go so `go mod tidy` succeeds cleanly without network.
+		if err := os.WriteFile(filepath.Join(libDir, "lib.go"), []byte("package lib\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile lib.go: %v", err)
+		}
+		runGitTest(t, libDir, "add", "docs/CHANGELOG.md", "lib.go")
+		runGitTest(t, libDir, "commit", "-m", "add changelog and lib.go")
+		runGitTest(t, libDir, "tag", "v0.1.0")
+
+		// Add a new commit after v0.1.0 to trigger a bump.
+		if err := os.WriteFile(filepath.Join(libDir, "README.md"), []byte("new feature\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile README.md: %v", err)
+		}
+		runGitTest(t, libDir, "add", "README.md")
+		runGitTest(t, libDir, "commit", "-m", "add feature")
+		runGitTest(t, libDir, "remote", "add", "origin", bareDir)
+		runGitTest(t, libDir, "push", "-u", "origin", "main", "--tags")
+
+		// Add a submodule without its own docs/CHANGELOG.md.
+		addTestSubmodule(t, libDir, "sub", "example.com/lib/sub", nil)
+		if err := os.WriteFile(filepath.Join(libDir, "sub", "sub.go"), []byte("package sub\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile sub.go: %v", err)
+		}
+		runGitTest(t, libDir, "add", "sub/sub.go")
+		runGitTest(t, libDir, "commit", "-m", "add sub.go")
+		runGitTest(t, libDir, "push", "origin", "main")
+
+		configs := map[string]ModuleConfig{
+			"lib":     {Deps: nil},
+			"lib/sub": {Deps: []string{"lib"}},
+		}
+		ordered, err := computeTopologicalOrder(configs)
+		if err != nil {
+			t.Fatalf("computeTopologicalOrder: %v", err)
+		}
+		moduleConfigs = configs
+		moduleDirs = ordered
+
+		// First run: bumps lib to v0.1.1, prepends header once, commits, pushes, tags v0.1.1 and sub/v0.1.1.
+		if err := updateAllModules(tmpDir, "patch"); err != nil {
+			t.Fatalf("first updateAllModules failed: %v", err)
+		}
+
+		wantCL := "# v0.1.1, 2026-11-28\n\n" + initialCL
+		gotCL, err := os.ReadFile(clPath)
+		if err != nil {
+			t.Fatalf("ReadFile CHANGELOG.md: %v", err)
+		}
+		if string(gotCL) != wantCL {
+			t.Errorf("CHANGELOG.md after bump:\ngot:\n%s\nwant:\n%s", string(gotCL), wantCL)
+		}
+
+		// Verify tag v0.1.1 points to HEAD (which includes the changelog commit).
+		headHash := runGitTest(t, libDir, "rev-parse", "HEAD")
+		tagHash := runGitTest(t, libDir, "rev-parse", "v0.1.1")
+		if tagHash != headHash {
+			t.Errorf("tag v0.1.1 points to %s, want HEAD %s", tagHash, headHash)
+		}
+		// Verify remote has both tags.
+		remoteTags := runGitTest(t, bareDir, "tag", "-l")
+		for _, wantTag := range []string{"v0.1.1", "sub/v0.1.1"} {
+			if !strings.Contains(remoteTags, wantTag) {
+				t.Errorf("remote tags missing %q:\n%s", wantTag, remoteTags)
+			}
+		}
+
+		// Second run: nothing changed since v0.1.1 -> both modules kept, changelog unchanged.
+		if err := updateAllModules(tmpDir, "patch"); err != nil {
+			t.Fatalf("second updateAllModules failed: %v", err)
+		}
+		wantSecond := []ModuleResult{
+			{ModuleName: "example.com/lib", TagOrHash: "v0.1.1", Updated: false},
+			{ModuleName: "example.com/lib/sub", TagOrHash: "v0.1.1", Updated: false},
+		}
+		if len(moduleResults) != len(wantSecond) {
+			t.Fatalf("second run len(moduleResults) = %d, want %d", len(moduleResults), len(wantSecond))
+		}
+		for i, want := range wantSecond {
+			if moduleResults[i] != want {
+				t.Errorf("second run moduleResults[%d] = %+v, want %+v", i, moduleResults[i], want)
+			}
+		}
+		gotCLAfter, err := os.ReadFile(clPath)
+		if err != nil {
+			t.Fatalf("ReadFile CHANGELOG.md after second run: %v", err)
+		}
+		if string(gotCLAfter) != wantCL {
+			t.Errorf("CHANGELOG.md changed on second run:\ngot:\n%s\nwant:\n%s", string(gotCLAfter), wantCL)
 		}
 	})
 }
