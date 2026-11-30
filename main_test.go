@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -728,6 +729,125 @@ func TestPrependChangelogHeader(t *testing.T) {
 		}
 		if string(gotCLAfter) != wantCL {
 			t.Errorf("CHANGELOG.md changed on second run:\ngot:\n%s\nwant:\n%s", string(gotCLAfter), wantCL)
+		}
+	})
+}
+
+func TestCollectManagedModules(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	writeGoMod := func(relDir, modName string) {
+		t.Helper()
+		dir := filepath.Join(tmpDir, relDir)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", dir, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module "+modName+"\n\ngo 1.26\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile(%s/go.mod): %v", dir, err)
+		}
+	}
+
+	writeGoMod("compute", "github.com/gomlx/compute")
+	writeGoMod("gomlx", "github.com/gomlx/gomlx")
+	writeGoMod("gomlx-extra", "github.com/gomlx/gomlx-extra")
+	writeGoMod("gomlx/examples", "github.com/gomlx/gomlx/examples")
+	writeGoMod("only-sub/sub", "github.com/gomlx/only-sub/sub")
+
+	got := collectManagedModules(tmpDir, []string{
+		"compute",
+		"gomlx",
+		"gomlx-extra",
+		"gomlx/examples",
+		"only-sub/sub",
+		"does-not-exist",
+	})
+	want := []string{
+		"github.com/gomlx/compute",
+		"github.com/gomlx/gomlx",
+		"github.com/gomlx/gomlx-extra",
+		"github.com/gomlx/only-sub/sub",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("collectManagedModules = %v, want %v", got, want)
+	}
+}
+
+func TestMergeGoPatternList(t *testing.T) {
+	tests := []struct {
+		name     string
+		existing string
+		patterns []string
+		want     string
+	}{
+		{
+			name:     "empty existing",
+			existing: "",
+			patterns: []string{"github.com/gomlx/compute", "github.com/gomlx/gomlx"},
+			want:     "github.com/gomlx/compute,github.com/gomlx/gomlx",
+		},
+		{
+			name:     "existing none is replaced",
+			existing: "none",
+			patterns: []string{"github.com/gomlx/gomlx"},
+			want:     "github.com/gomlx/gomlx",
+		},
+		{
+			name:     "preserves existing and deduplicates",
+			existing: "corp.example.com, github.com/gomlx/compute ,corp.example.com",
+			patterns: []string{"github.com/gomlx/compute", "github.com/gomlx/gomlx"},
+			want:     "corp.example.com,github.com/gomlx/compute,github.com/gomlx/gomlx",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mergeGoPatternList(tc.existing, tc.patterns); got != tc.want {
+				t.Errorf("mergeGoPatternList(%q, %v) = %q, want %q", tc.existing, tc.patterns, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestManagedGoEnv(t *testing.T) {
+	origManaged := managedModules
+	defer func() { managedModules = origManaged }()
+
+	t.Run("empty returns nil", func(t *testing.T) {
+		managedModules = nil
+		if got := managedGoEnv(); got != nil {
+			t.Errorf("managedGoEnv() = %v, want nil", got)
+		}
+	})
+
+	t.Run("inherits GOPRIVATE and appends managed plus extra modules", func(t *testing.T) {
+		t.Setenv("GOPRIVATE", "corp.example.com")
+		t.Setenv("GONOPROXY", "")
+		t.Setenv("GONOSUMDB", "")
+
+		managedModules = []string{"github.com/gomlx/compute", "github.com/gomlx/gomlx"}
+		got := managedGoEnv("github.com/gomlx/gomlx/examples", "github.com/gomlx/go-xla")
+		want := []string{
+			"GONOPROXY=corp.example.com,github.com/gomlx/compute,github.com/gomlx/go-xla,github.com/gomlx/gomlx",
+			"GONOSUMDB=corp.example.com,github.com/gomlx/compute,github.com/gomlx/go-xla,github.com/gomlx/gomlx",
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("managedGoEnv() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("preserves separate GONOPROXY and GONOSUMDB overrides", func(t *testing.T) {
+		t.Setenv("GOPRIVATE", "ignored.example.com")
+		t.Setenv("GONOPROXY", "proxy-bypass.example.com")
+		t.Setenv("GONOSUMDB", "sumdb-bypass.example.com")
+
+		managedModules = []string{"github.com/gomlx/gomlx"}
+		got := managedGoEnv()
+		want := []string{
+			"GONOPROXY=proxy-bypass.example.com,github.com/gomlx/gomlx",
+			"GONOSUMDB=sumdb-bypass.example.com,github.com/gomlx/gomlx",
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("managedGoEnv() = %v, want %v", got, want)
 		}
 	})
 }

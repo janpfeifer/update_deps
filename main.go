@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -109,6 +110,10 @@ var repoBumped = make(map[string]bool)
 
 // moduleResults stores the processing summary for all modules in order.
 var moduleResults []ModuleResult
+
+// managedModules stores the sorted, deduplicated Go module path prefixes managed
+// by the current run, used to populate GONOPROXY and GONOSUMDB for go get and go mod tidy.
+var managedModules []string
 
 // nowFunc returns the current time; overridden in tests for deterministic dates.
 var nowFunc = time.Now
@@ -488,6 +493,7 @@ func updateAllModules(rootDir, bumpType string) error {
 	repoVersions = make(map[string]Version)
 	repoBumped = make(map[string]bool)
 	moduleResults = nil
+	managedModules = collectManagedModules(rootDir, moduleDirs)
 
 	for _, dir := range moduleDirs {
 		absDir := filepath.Join(rootDir, dir)
@@ -766,7 +772,7 @@ func updateDependenciesTag(dir, moduleName string) (bool, error) {
 
 	// Run go mod tidy
 	fmt.Println("    Running go mod tidy...")
-	if err := runCommand(dir, "go", "mod", "tidy"); err != nil {
+	if err := runGoModTidy(dir); err != nil {
 		return false, fmt.Errorf("failed to run go mod tidy: %w", err)
 	}
 
@@ -916,7 +922,7 @@ func updateDependenciesHash(dir, moduleName string) (bool, error) {
 
 	// Always run go mod tidy
 	fmt.Println("    Running go mod tidy...")
-	if err := runCommand(dir, "go", "mod", "tidy"); err != nil {
+	if err := runGoModTidy(dir); err != nil {
 		return false, fmt.Errorf("failed to run go mod tidy: %w", err)
 	}
 
@@ -938,10 +944,126 @@ func updateDependenciesHash(dir, moduleName string) (bool, error) {
 	return false, nil
 }
 
-// runGoGet executes 'go get <dep>@<target>' with GOPROXY=direct.
+// collectManagedModules reads the Go module path from each existing directory in dirs
+// and returns a sorted, deduplicated list of module path prefixes suitable for
+// GONOPROXY and GONOSUMDB. Sub-module paths already covered by a parent module prefix
+// are omitted.
+func collectManagedModules(rootDir string, dirs []string) []string {
+	var mods []string
+	seen := make(map[string]bool)
+	for _, dir := range dirs {
+		absDir := filepath.Join(rootDir, dir)
+		modName, err := getModuleName(absDir)
+		if err != nil || modName == "" || seen[modName] {
+			continue
+		}
+		seen[modName] = true
+		mods = append(mods, modName)
+	}
+	sort.Strings(mods)
+	return pruneCoveredModulePrefixes(mods)
+}
+
+// pruneCoveredModulePrefixes removes paths from a sorted slice that are already
+// matched as a subpath of an earlier prefix (e.g. "a/b/sub" when "a/b" is present).
+func pruneCoveredModulePrefixes(sortedMods []string) []string {
+	var result []string
+	for _, mod := range sortedMods {
+		covered := false
+		for _, prev := range result {
+			if mod == prev || strings.HasPrefix(mod, prev+"/") {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			result = append(result, mod)
+		}
+	}
+	return result
+}
+
+// mergeGoPatternList appends any new patterns not already present in existing
+// (a comma-separated Go glob list such as GONOPROXY or GONOSUMDB).
+func mergeGoPatternList(existing string, patterns []string) string {
+	var merged []string
+	seen := make(map[string]bool)
+	for _, part := range strings.Split(existing, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" || p == "none" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		merged = append(merged, p)
+	}
+	for _, part := range patterns {
+		p := strings.TrimSpace(part)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		merged = append(merged, p)
+	}
+	return strings.Join(merged, ",")
+}
+
+// readBaseGoEnv returns the effective GONOPROXY and GONOSUMDB values configured
+// in the current Go environment (including GOPRIVATE inheritance and `go env -w`).
+func readBaseGoEnv() (goNoProxy, goNoSumDB string) {
+	cmd := exec.Command("go", "env", "-json", "GONOPROXY", "GONOSUMDB")
+	out, err := cmd.Output()
+	if err == nil {
+		var env struct {
+			GoNoProxy string `json:"GONOPROXY"`
+			GoNoSumDB string `json:"GONOSUMDB"`
+		}
+		if err := json.Unmarshal(out, &env); err == nil {
+			return env.GoNoProxy, env.GoNoSumDB
+		}
+	}
+	goPrivate := os.Getenv("GOPRIVATE")
+	goNoProxy = os.Getenv("GONOPROXY")
+	if goNoProxy == "" {
+		goNoProxy = goPrivate
+	}
+	goNoSumDB = os.Getenv("GONOSUMDB")
+	if goNoSumDB == "" {
+		goNoSumDB = goPrivate
+	}
+	return goNoProxy, goNoSumDB
+}
+
+// managedGoEnv builds GONOPROXY and GONOSUMDB environment overrides covering
+// all managed modules (plus any extraModules) while preserving existing Go settings.
+// Bypassing proxy.golang.org and sum.golang.org for managed modules prevents 404
+// failures right after pushing new commits or tags before caches/indexes catch up.
+func managedGoEnv(extraModules ...string) []string {
+	all := make([]string, 0, len(managedModules)+len(extraModules))
+	all = append(all, managedModules...)
+	all = append(all, extraModules...)
+	sort.Strings(all)
+	patterns := pruneCoveredModulePrefixes(all)
+	if len(patterns) == 0 {
+		return nil
+	}
+	baseNoProxy, baseNoSumDB := readBaseGoEnv()
+	return []string{
+		"GONOPROXY=" + mergeGoPatternList(baseNoProxy, patterns),
+		"GONOSUMDB=" + mergeGoPatternList(baseNoSumDB, patterns),
+	}
+}
+
+// runGoGet executes 'go get <dep>@<target>' bypassing proxy.golang.org and
+// sum.golang.org for managed modules so freshly pushed tags/commits resolve directly.
 func runGoGet(dir, dep, target string) error {
 	targetSpec := fmt.Sprintf("%s@%s", dep, target)
-	return runCommandWithEnv(dir, []string{"GOPROXY=direct"}, "go", "get", targetSpec)
+	return runCommandWithEnv(dir, managedGoEnv(dep), "go", "get", targetSpec)
+}
+
+// runGoModTidy executes 'go mod tidy' bypassing proxy.golang.org and
+// sum.golang.org for managed modules.
+func runGoModTidy(dir string) error {
+	return runCommandWithEnv(dir, managedGoEnv(), "go", "mod", "tidy")
 }
 
 // hasGoModChanges checks if go.mod or go.sum have uncommitted changes.
