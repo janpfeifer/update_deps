@@ -18,6 +18,9 @@ go-darwinml:
 compute-onnx:
   - compute
 
+compute-cuda:
+  - compute
+
 compute-onnx/cmd/onnxruntime_installer:
   - compute-onnx
 
@@ -25,6 +28,7 @@ gomlx:
   - compute
   - go-xla
   - compute-onnx
+  - compute-cuda
   - go-darwinml
 
 go-huggingface:
