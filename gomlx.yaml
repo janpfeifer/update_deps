@@ -43,6 +43,13 @@ gomlx/examples:
   - go-huggingface
   - onnx-gomlx
 
+go-huggingface/benchmarks:
+  deps:
+    - gomlx
+    - go-huggingface
+    - onnx-gomlx
+  no_tag: true
+
 go-huggingface/modeltests/internal/generators/yzma:
   deps:
     - go-huggingface
