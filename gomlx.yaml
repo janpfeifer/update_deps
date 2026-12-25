@@ -59,3 +59,12 @@ onnx-gomlx/modeltests/internal/generators/ort:
   deps:
     - go-huggingface
   no_tag: true
+
+ollame:
+  deps:
+    - compute
+    - compute-cuda
+    - go-darwinml
+    - gomlx
+    - go-huggingface
+    
