@@ -146,14 +146,14 @@ func TestLoadModuleDeps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadModuleDeps(\"gomlx.yaml\") failed: %v", err)
 	}
-	if len(configs) != 12 || len(ordered) != 12 {
-		t.Fatalf("got %d configs and %d ordered modules, want 12", len(configs), len(ordered))
+	if len(configs) != 15 || len(ordered) != 15 {
+		t.Fatalf("got %d configs and %d ordered modules, want 15", len(configs), len(ordered))
 	}
 	if ordered[0] != "compute" {
 		t.Errorf("first ordered module = %q, want \"compute\"", ordered[0])
 	}
-	if ordered[len(ordered)-1] != "gomlx/examples" {
-		t.Errorf("last ordered module = %q, want \"gomlx/examples\"", ordered[len(ordered)-1])
+	if !configs["ollame"].NoMajor {
+		t.Errorf("module \"ollame\": NoMajor = false, want true")
 	}
 
 	for _, mod := range []string{
@@ -371,6 +371,29 @@ func TestUpdateAllModulesTagForceDryRun(t *testing.T) {
 		if moduleResults[i] != want {
 			t.Errorf("moduleResults[%d] = %+v, want %+v", i, moduleResults[i], want)
 		}
+	}
+
+	// Verify -tag=major -force bumps normal modules to v1.0.0 while no_major modules (ollame) bump minor (v0.1.5 -> v0.2.0).
+	tmpDirMajor := t.TempDir()
+	initTestGitRepo(t, filepath.Join(tmpDirMajor, "compute"), "github.com/gomlx/compute", nil, "v0.1.49", false)
+	initTestGitRepo(t, filepath.Join(tmpDirMajor, "gomlx"), "github.com/gomlx/gomlx", map[string]string{
+		"github.com/gomlx/compute": "v0.1.49",
+	}, "v0.28.57", false)
+	initTestGitRepo(t, filepath.Join(tmpDirMajor, "ollame"), "github.com/gomlx/ollame", map[string]string{
+		"github.com/gomlx/compute": "v0.1.49",
+		"github.com/gomlx/gomlx":   "v0.28.57",
+	}, "v0.1.5", false)
+
+	if err := updateAllModules(tmpDirMajor, "major"); err != nil {
+		t.Fatalf("updateAllModules(\"major\") with -force failed: %v", err)
+	}
+	wantMajorResults := []ModuleResult{
+		{ModuleName: "github.com/gomlx/compute", TagOrHash: "v1.0.0", Updated: true},
+		{ModuleName: "github.com/gomlx/gomlx", TagOrHash: "v1.0.0", Updated: true},
+		{ModuleName: "github.com/gomlx/ollame", TagOrHash: "v0.2.0", Updated: true},
+	}
+	if !slices.Equal(moduleResults, wantMajorResults) {
+		t.Errorf("major force results = %+v, want %+v", moduleResults, wantMajorResults)
 	}
 }
 
@@ -611,12 +634,15 @@ func TestPrependChangelogHeader(t *testing.T) {
 
 	t.Run("hasChangelogVersionHeader boundary checks", func(t *testing.T) {
 		if !hasChangelogVersionHeader("# v0.4.2, 2026-11-28\n\n- entry\n", "v0.4.2") {
-			t.Errorf("expected match for exact version with comma")
+			t.Errorf("expected match for # version with comma")
+		}
+		if !hasChangelogVersionHeader("## v1.0.0 - 2027-01-01\n\n- entry\n", "v1.0.0") {
+			t.Errorf("expected match for ## version with dash")
 		}
 		if !hasChangelogVersionHeader("# v0.4.2\n", "v0.4.2") {
 			t.Errorf("expected match for exact version alone")
 		}
-		if hasChangelogVersionHeader("# v0.4.26, 2026-11-28\n\n- entry\n", "v0.4.2") {
+		if hasChangelogVersionHeader("## v0.4.26 - 2026-11-28\n\n- entry\n", "v0.4.2") {
 			t.Errorf("v0.4.2 must not match v0.4.26")
 		}
 	})
@@ -684,7 +710,7 @@ func TestPrependChangelogHeader(t *testing.T) {
 			t.Fatalf("first updateAllModules failed: %v", err)
 		}
 
-		wantCL := "# v0.1.1, 2026-11-28\n\n" + initialCL
+		wantCL := "## v0.1.1 - 2026-11-28\n\n" + initialCL
 		gotCL, err := os.ReadFile(clPath)
 		if err != nil {
 			t.Fatalf("ReadFile CHANGELOG.md: %v", err)

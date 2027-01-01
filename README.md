@@ -62,6 +62,18 @@ go-huggingface/modeltests/internal/generators/yzma:
 - `no_tag: true` modules **must be leaf modules**: if any other module depends on a `no_tag` module, `update_deps` fails with a configuration error.
 - Commits inside a `no_tag` sub-module directory remain excluded from the parent root module's change detection (`:(exclude)<subdir>`), so updating a `no_tag` sub-module does not trigger a version bump on its parent repository.
 
+### 5. Pre-`v1` Modules (`no_major: true`)
+Modules that should remain on `v0.x` during a coordinated `-tag=major` bump (such as `ollame`) can set `no_major: true`:
+
+```yaml
+ollame:
+  deps:
+    - gomlx
+  no_major: true
+```
+
+- When `-tag=major` is requested, `update_deps` downgrades that module's bump from `"major"` to `"minor"` (e.g., `v0.1.5` → `v0.2.0`) while still updating its `go.mod` dependencies to the newly tagged `v1.0.0` upstream modules.
+
 ---
 
 ## Usage

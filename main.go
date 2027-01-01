@@ -43,8 +43,9 @@ type ModuleResult struct {
 //	    - other/module
 //	  no_tag: true
 type ModuleConfig struct {
-	Deps  []string `yaml:"deps"`
-	NoTag bool     `yaml:"no_tag"`
+	Deps    []string `yaml:"deps"`
+	NoTag   bool     `yaml:"no_tag"`
+	NoMajor bool     `yaml:"no_major"`
 }
 
 // UnmarshalYAML implements yaml.Unmarshaler so a module entry can be either
@@ -79,8 +80,12 @@ func (c *ModuleConfig) UnmarshalYAML(value *yaml.Node) error {
 				if err := val.Decode(&c.NoTag); err != nil {
 					return fmt.Errorf("invalid no_tag field: %w", err)
 				}
+			case "no_major":
+				if err := val.Decode(&c.NoMajor); err != nil {
+					return fmt.Errorf("invalid no_major field: %w", err)
+				}
 			default:
-				return fmt.Errorf("unknown module option %q (supported options: deps, no_tag)", key)
+				return fmt.Errorf("unknown module option %q (supported options: deps, no_tag, no_major)", key)
 			}
 		}
 		return nil
@@ -624,7 +629,11 @@ func processDirectoryTag(rootDir, dir, bumpType string) error {
 			} else if !*flagForce && hasModuleTag && latestModuleTag.LessThan(repoVersions[repoDir]) {
 				// Submodule lagging behind adopts current repo version
 			} else {
-				bumped, err := repoVersions[repoDir].Bump(bumpType)
+				effectiveBump := bumpType
+				if effectiveBump == "major" && moduleConfigs[dir].NoMajor {
+					effectiveBump = "minor"
+				}
+				bumped, err := repoVersions[repoDir].Bump(effectiveBump)
 				if err != nil {
 					return err
 				}
@@ -1081,16 +1090,18 @@ func hasGoModChanges(dir string) (bool, error) {
 }
 
 // hasChangelogVersionHeader reports whether trimmed changelog text already starts
-// with a top-level heading for verStr (e.g. "# v0.29.0" or "# v0.29.0, 2026-11-28").
+// with a Markdown heading for verStr (e.g. "## v1.0.0 - 2027-01-01" or "# v0.29.0, 2026-11-28").
 func hasChangelogVersionHeader(trimmed, verStr string) bool {
 	firstLine, _, _ := strings.Cut(trimmed, "\n")
 	firstLine = strings.TrimRight(firstLine, "\r")
-	prefix := "# " + verStr
-	if !strings.HasPrefix(firstLine, prefix) {
-		return false
+	for _, h := range []string{"## ", "# "} {
+		prefix := h + verStr
+		if strings.HasPrefix(firstLine, prefix) {
+			rest := firstLine[len(prefix):]
+			return rest == "" || rest[0] == ',' || rest[0] == ' ' || rest[0] == ':' || rest[0] == '-'
+		}
 	}
-	rest := firstLine[len(prefix):]
-	return rest == "" || rest[0] == ',' || rest[0] == ' ' || rest[0] == ':'
+	return false
 }
 
 // prependChangelogHeader prepends "# vX.Y.Z, YYYY-MM-DD" to docs/CHANGELOG.md in dir
