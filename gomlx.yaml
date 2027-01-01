@@ -67,4 +67,5 @@ ollame:
     - go-darwinml
     - gomlx
     - go-huggingface
-    
+  no_major: true
+
